@@ -136,7 +136,20 @@ option.
 
 ### 4. Codex CLI
 
-Already done in `~/.codex/config.toml`:
+The remote MCP endpoint supports OAuth 2.1 with PKCE and the existing
+`auth.bezrabotnyi.com` SSO session. Register the endpoint once, then complete
+the browser login:
+
+```bash
+codex mcp add pswd --url https://pswd.bezrabotnyi.com/mcp
+codex mcp login pswd
+```
+
+The API-key bearer contract remains available for service-to-service clients.
+Do not put a live key into this README, chat, shell history, or command-line
+arguments.
+
+The previous API-key setup remains available for non-interactive clients:
 
 ```toml
 [mcp_servers.sss]
@@ -146,7 +159,7 @@ bearer_token_env_var = "SSS_API_KEY"
 
 `SSS_API_KEY` is loaded by `~/.profile` from `~/.config/sss-mcp/api-key.env`.
 
-Restart Codex (`codex` in a new login shell). The remote SSS endpoint exposes
+The remote SSS endpoint exposes
 `ask_secret`, `list_secret_run_profiles`, `ask_secret_run`, `get_secret`,
 `list_secrets`, `register_agent`, `delete_secret`, and `rename_secret`. The
 narrow stdio entrypoint exposes `ask_secret`, `list_secret_run_profiles`, and
@@ -159,7 +172,7 @@ For tool calls, pass `agent_id` to `get_secret` to get true E2E.
 ```bash
 claude mcp add sss --transport http \
   --url https://pswd.bezrabotnyi.com/mcp \
-  --header "Authorization: Bearer ***"
+  # Configure Authorization through the client's protected credential store.
 ```
 
 ## How agents get the API key
@@ -222,10 +235,10 @@ The page lists metadata and supports adding, renaming and deleting entries.
 Use **Show** on a ready entry to explicitly reveal its value; **Hide** clears it
 from the page, and refreshing the list clears all revealed values. Pending entries
 cannot be revealed. The value endpoint is authenticated and returns `no-store`
-responses. The `/mcp` endpoint keeps its Bearer-token authentication for agent
-clients.
+responses. The `/mcp` endpoint accepts OAuth 2.1 bearer tokens minted after the same SSO
+session. API-key bearer authentication remains available for service clients.
 
-This SSO gate is limited to the management page and `/api/` browser requests.
+The management page and `/api/` browser requests use the existing SSO session.
 The anonymous `/secret` upload and one-time `/i/<token>` input links remain
 available under their existing contracts. A link token grants one pending
 submission; the management list does not expose it.

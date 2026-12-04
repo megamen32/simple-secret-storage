@@ -2,7 +2,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Storage, SecretMeta } from './storage.js';
 import {
   ensureDirs,
@@ -28,6 +28,12 @@ if (!API_KEY) {
   process.exit(1);
 }
 const SERVER_URL = process.env.SSS_SERVER_URL ?? `http://127.0.0.1:${PORT}`;
+const OAUTH_ISSUER = SERVER_URL.replace(/\/+$/g, '');
+const OAUTH_SCOPES = ['secrets.read', 'secrets.write'] as const;
+const OAUTH_ACCESS_TTL_SECONDS = 3600;
+const OAUTH_REFRESH_TTL_SECONDS = 30 * 24 * 3600;
+const OAUTH_CODE_TTL_SECONDS = 300;
+const OAUTH_SIGNING_KEY = API_KEY ?? '';
 const COMPLETION_CALLBACK = getCompletionCallback();
 
 /* ================================================================
@@ -90,6 +96,8 @@ type SessionMode = 'bearer' | 'sso';
 function sessionFor(req: Request): { mode: SessionMode; user?: string } {
   const user = ssoIdentity(req);
   if (user) return { mode: 'sso', user };
+  const bearer = oauthBearer(req);
+  if (bearer?.user) return { mode: 'bearer', user: bearer.user };
   return { mode: 'bearer' };
 }
 
@@ -111,8 +119,118 @@ function isSameSsoOrigin(req: Request): boolean {
   }
 }
 
+type OAuthClient = {
+  client_id: string;
+  client_name?: string;
+  redirect_uris: string[];
+  token_endpoint_auth_method: 'none' | 'client_secret_post';
+  client_secret?: string;
+};
+
+type OAuthCodePayload = {
+  typ: 'oauth_code';
+  jti: string;
+  client_id: string;
+  redirect_uri: string;
+  sub: string;
+  scope: string;
+  code_challenge: string;
+  exp: number;
+};
+
+type OAuthTokenPayload = {
+  typ: 'oauth_access' | 'oauth_refresh';
+  jti: string;
+  client_id: string;
+  sub: string;
+  scope: string;
+  exp: number;
+};
+
+const oauthClients = new Map<string, OAuthClient>();
+const oauthUsedCodes = new Map<string, number>();
+
+function oauthB64(value: string | Buffer): string {
+  return Buffer.from(value).toString('base64url');
+}
+
+function signOAuthPayload(payload: Record<string, unknown>): string {
+  const body = oauthB64(JSON.stringify(payload));
+  const signature = createHmac('sha256', OAUTH_SIGNING_KEY).update(body).digest('base64url');
+  return body + '.' + signature;
+}
+
+function verifyOAuthPayload<T extends { typ: string; exp: number }>(token: string, type: T['typ']): T | null {
+  const [body, signature] = token.split('.');
+  if (!body || !signature) return null;
+  const expected = createHmac('sha256', OAUTH_SIGNING_KEY).update(body).digest('base64url');
+  if (signature.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as T;
+    if (payload.typ !== type || !Number.isFinite(payload.exp) || payload.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function validOAuthRedirectUri(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    if (url.hash) return false;
+    if (url.protocol === 'https:') return true;
+    return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function oauthScope(value: unknown): string | null {
+  const requested = typeof value === 'string' && value.trim()
+    ? value.trim().split(/\s+/)
+    : [...OAUTH_SCOPES];
+  if (requested.some(scope => !(OAUTH_SCOPES as readonly string[]).includes(scope))) return null;
+  return [...new Set(requested)].join(' ');
+}
+
+function oauthBearer(req: Request): { mode: 'api' | 'oauth'; user?: string; scope?: string } | null {
+  const authorization = req.headers.authorization;
+  if (authorization === 'Bearer ' + API_KEY) return { mode: 'api' };
+  if (typeof authorization !== 'string') return null;
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const access = verifyOAuthPayload<OAuthTokenPayload>(match[1], 'oauth_access');
+  return access ? { mode: 'oauth', user: access.sub, scope: access.scope } : null;
+}
+
+function oauthClientAuth(req: Request, client: OAuthClient): boolean {
+  if (client.token_endpoint_auth_method === 'none') return true;
+  return typeof req.body?.client_secret === 'string' && req.body.client_secret === client.client_secret;
+}
+
+function pruneOAuthState(): void {
+  const now = Date.now();
+  for (const [jti, expiresAt] of oauthUsedCodes) {
+    if (expiresAt <= now) oauthUsedCodes.delete(jti);
+  }
+}
+setInterval(pruneOAuthState, 60_000);
+
 function auth(req: Request, res: Response, next: NextFunction): void {
-  if (req.headers.authorization === `Bearer ${API_KEY}`) {
+  const bearer = oauthBearer(req);
+  if (bearer) {
+    if (
+      bearer.mode === 'oauth' &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      !bearer.scope?.split(' ').includes('secrets.write')
+    ) {
+      res.status(403).json({ error: 'insufficient_scope' });
+      return;
+    }
     next();
     return;
   }
@@ -295,14 +413,178 @@ function makeServer(): McpServer {
   return s;
 }
 
-app.all('/mcp', async (req: any, res: any, next: NextFunction) => {
-  if (req.headers.authorization !== `Bearer ${API_KEY}`) {
-    res.status(401).json({ error: 'unauthorized' });
+function oauthMetadata(): Record<string, unknown> {
+  return {
+    issuer: OAUTH_ISSUER,
+    authorization_endpoint: OAUTH_ISSUER + '/oauth/authorize',
+    token_endpoint: OAUTH_ISSUER + '/oauth/token',
+    registration_endpoint: OAUTH_ISSUER + '/oauth/register',
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+    scopes_supported: [...OAUTH_SCOPES],
+  };
+}
+
+function protectedResourceMetadata(): Record<string, unknown> {
+  return {
+    resource: OAUTH_ISSUER + '/mcp',
+    authorization_servers: [OAUTH_ISSUER],
+    bearer_methods_supported: ['header'],
+    scopes_supported: [...OAUTH_SCOPES],
+  };
+}
+
+app.get(
+  ['/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource', '/mcp/.well-known/oauth-protected-resource'],
+  (req: Request, res: Response) => {
+    const metadata = req.path.endsWith('oauth-authorization-server')
+      ? oauthMetadata()
+      : protectedResourceMetadata();
+    res.set('Cache-Control', 'no-store').json(metadata);
+  },
+);
+
+app.post('/oauth/register', (req: Request, res: Response) => {
+  const body = req.body ?? {};
+  if (!Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0 || body.redirect_uris.some((uri: unknown) => !validOAuthRedirectUri(uri))) {
+    res.status(400).json({ error: 'invalid_client_metadata', error_description: 'redirect_uris must contain valid HTTPS or loopback HTTP URLs' });
     return;
   }
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    res.status(405).end();
+  const authMethod = body.token_endpoint_auth_method === 'client_secret_post' ? 'client_secret_post' : 'none';
+  const client: OAuthClient = {
+    client_id: 'sss-' + randomBytes(16).toString('hex'),
+    client_name: typeof body.client_name === 'string' ? body.client_name.slice(0, 128) : undefined,
+    redirect_uris: body.redirect_uris,
+    token_endpoint_auth_method: authMethod,
+    client_secret: authMethod === 'client_secret_post' ? randomBytes(32).toString('hex') : undefined,
+  };
+  oauthClients.set(client.client_id, client);
+  res.status(201).json({
+    client_id: client.client_id,
+    ...(client.client_secret ? { client_secret: client.client_secret } : {}),
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    redirect_uris: client.redirect_uris,
+    grant_types: ['authorization_code', 'refresh_token'],
+    response_types: ['code'],
+    token_endpoint_auth_method: client.token_endpoint_auth_method,
+  });
+});
+
+app.get('/oauth/authorize', (req: Request, res: Response) => {
+  const clientId = typeof req.query.client_id === 'string' ? req.query.client_id : '';
+  const redirectUri = typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri : '';
+  const responseType = typeof req.query.response_type === 'string' ? req.query.response_type : '';
+  const challenge = typeof req.query.code_challenge === 'string' ? req.query.code_challenge : '';
+  const method = typeof req.query.code_challenge_method === 'string' ? req.query.code_challenge_method : '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const client = oauthClients.get(clientId);
+  if (!client || responseType !== 'code' || !client.redirect_uris.includes(redirectUri) || !challenge || method !== 'S256' || !state) {
+    res.status(400).json({ error: 'invalid_request' });
+    return;
+  }
+  const user = ssoIdentity(req);
+  if (!user) {
+    res.status(401).json({ error: 'login_required' });
+    return;
+  }
+  const scope = oauthScope(req.query.scope);
+  if (!scope) {
+    res.status(400).json({ error: 'invalid_scope' });
+    return;
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const code = signOAuthPayload({
+    typ: 'oauth_code',
+    jti: randomUUID(),
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    sub: user,
+    scope,
+    code_challenge: challenge,
+    exp: now + OAUTH_CODE_TTL_SECONDS,
+  } satisfies OAuthCodePayload);
+  const callback = new URL(redirectUri);
+  callback.searchParams.set('code', code);
+  callback.searchParams.set('state', state);
+  res.redirect(callback.toString());
+});
+
+app.post('/oauth/token', (req: Request, res: Response) => {
+  const body = req.body ?? {};
+  const clientId = typeof body.client_id === 'string' ? body.client_id : '';
+  const client = oauthClients.get(clientId);
+  if (!client || !oauthClientAuth(req, client)) {
+    res.status(401).json({ error: 'invalid_client' });
+    return;
+  }
+  if (body.grant_type === 'refresh_token') {
+    const refresh = typeof body.refresh_token === 'string'
+      ? verifyOAuthPayload<OAuthTokenPayload>(body.refresh_token, 'oauth_refresh')
+      : null;
+    if (!refresh || refresh.client_id !== clientId) {
+      res.status(400).json({ error: 'invalid_grant' });
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const access = signOAuthPayload({
+      typ: 'oauth_access',
+      jti: randomUUID(),
+      client_id: clientId,
+      sub: refresh.sub,
+      scope: refresh.scope,
+      exp: now + OAUTH_ACCESS_TTL_SECONDS,
+    } satisfies OAuthTokenPayload);
+    return res.json({ access_token: access, token_type: 'Bearer', expires_in: OAUTH_ACCESS_TTL_SECONDS, scope: refresh.scope });
+  }
+  if (body.grant_type !== 'authorization_code') {
+    res.status(400).json({ error: 'unsupported_grant_type' });
+    return;
+  }
+  const code = typeof body.code === 'string' ? verifyOAuthPayload<OAuthCodePayload>(body.code, 'oauth_code') : null;
+  const verifier = typeof body.code_verifier === 'string' ? body.code_verifier : '';
+  const redirectUri = typeof body.redirect_uri === 'string' ? body.redirect_uri : '';
+  if (!code || oauthUsedCodes.has(code.jti) || code.client_id !== clientId || code.redirect_uri !== redirectUri || !verifier) {
+    res.status(400).json({ error: 'invalid_grant' });
+    return;
+  }
+  const computedChallenge = createHash('sha256').update(verifier).digest('base64url');
+  if (computedChallenge !== code.code_challenge) {
+    res.status(400).json({ error: 'invalid_grant' });
+    return;
+  }
+  oauthUsedCodes.set(code.jti, code.exp * 1000);
+  const now = Math.floor(Date.now() / 1000);
+  const access = signOAuthPayload({
+    typ: 'oauth_access',
+    jti: randomUUID(),
+    client_id: clientId,
+    sub: code.sub,
+    scope: code.scope,
+    exp: now + OAUTH_ACCESS_TTL_SECONDS,
+  } satisfies OAuthTokenPayload);
+  const refresh = signOAuthPayload({
+    typ: 'oauth_refresh',
+    jti: randomUUID(),
+    client_id: clientId,
+    sub: code.sub,
+    scope: code.scope,
+    exp: now + OAUTH_REFRESH_TTL_SECONDS,
+  } satisfies OAuthTokenPayload);
+  return res.json({
+    access_token: access,
+    token_type: 'Bearer',
+    expires_in: OAUTH_ACCESS_TTL_SECONDS,
+    refresh_token: refresh,
+    scope: code.scope,
+  });
+});
+
+app.all('/mcp', async (req: any, res: any, next: NextFunction) => {
+  if (!oauthBearer(req)) {
+    res.set('WWW-Authenticate', 'Bearer resource_metadata="' + OAUTH_ISSUER + '/.well-known/oauth-protected-resource"');
+    res.status(401).json({ error: 'unauthorized' });
     return;
   }
   const server = makeServer();
