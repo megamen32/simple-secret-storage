@@ -17,6 +17,7 @@ import {
 } from './config.js';
 import { buildCompletionEvent, getCompletionCallback, postCompletion } from './completion-callback.js';
 import { createRuntimeOperations, registerAskSecretTools, secretRequestName } from './ask-secret-tools.js';
+import { OAuthClient, OAuthStateStore } from './oauth-store.js';
 
 /* ================================================================
    ENV
@@ -119,14 +120,6 @@ function isSameSsoOrigin(req: Request): boolean {
   }
 }
 
-type OAuthClient = {
-  client_id: string;
-  client_name?: string;
-  redirect_uris: string[];
-  token_endpoint_auth_method: 'none' | 'client_secret_post';
-  client_secret?: string;
-};
-
 type OAuthCodePayload = {
   typ: 'oauth_code';
   jti: string;
@@ -147,8 +140,7 @@ type OAuthTokenPayload = {
   exp: number;
 };
 
-const oauthClients = new Map<string, OAuthClient>();
-const oauthUsedCodes = new Map<string, number>();
+const oauthState = new OAuthStateStore();
 
 function oauthB64(value: string | Buffer): string {
   return Buffer.from(value).toString('base64url');
@@ -213,10 +205,7 @@ function oauthClientAuth(req: Request, client: OAuthClient): boolean {
 }
 
 function pruneOAuthState(): void {
-  const now = Date.now();
-  for (const [jti, expiresAt] of oauthUsedCodes) {
-    if (expiresAt <= now) oauthUsedCodes.delete(jti);
-  }
+  oauthState.prune();
 }
 setInterval(pruneOAuthState, 60_000);
 
@@ -460,7 +449,7 @@ app.post('/oauth/register', (req: Request, res: Response) => {
     token_endpoint_auth_method: authMethod,
     client_secret: authMethod === 'client_secret_post' ? randomBytes(32).toString('hex') : undefined,
   };
-  oauthClients.set(client.client_id, client);
+  oauthState.registerClient(client);
   res.status(201).json({
     client_id: client.client_id,
     ...(client.client_secret ? { client_secret: client.client_secret } : {}),
@@ -479,7 +468,7 @@ app.get('/oauth/authorize', (req: Request, res: Response) => {
   const challenge = typeof req.query.code_challenge === 'string' ? req.query.code_challenge : '';
   const method = typeof req.query.code_challenge_method === 'string' ? req.query.code_challenge_method : '';
   const state = typeof req.query.state === 'string' ? req.query.state : '';
-  const client = oauthClients.get(clientId);
+  const client = oauthState.getClient(clientId);
   if (!client || responseType !== 'code' || !client.redirect_uris.includes(redirectUri) || !challenge || method !== 'S256' || !state) {
     res.status(400).json({ error: 'invalid_request' });
     return;
@@ -514,7 +503,7 @@ app.get('/oauth/authorize', (req: Request, res: Response) => {
 app.post('/oauth/token', (req: Request, res: Response) => {
   const body = req.body ?? {};
   const clientId = typeof body.client_id === 'string' ? body.client_id : '';
-  const client = oauthClients.get(clientId);
+  const client = oauthState.getClient(clientId);
   if (!client || !oauthClientAuth(req, client)) {
     res.status(401).json({ error: 'invalid_client' });
     return;
@@ -545,7 +534,7 @@ app.post('/oauth/token', (req: Request, res: Response) => {
   const code = typeof body.code === 'string' ? verifyOAuthPayload<OAuthCodePayload>(body.code, 'oauth_code') : null;
   const verifier = typeof body.code_verifier === 'string' ? body.code_verifier : '';
   const redirectUri = typeof body.redirect_uri === 'string' ? body.redirect_uri : '';
-  if (!code || oauthUsedCodes.has(code.jti) || code.client_id !== clientId || code.redirect_uri !== redirectUri || !verifier) {
+  if (!code || oauthState.hasUsedCode(code.jti) || code.client_id !== clientId || code.redirect_uri !== redirectUri || !verifier) {
     res.status(400).json({ error: 'invalid_grant' });
     return;
   }
@@ -554,7 +543,7 @@ app.post('/oauth/token', (req: Request, res: Response) => {
     res.status(400).json({ error: 'invalid_grant' });
     return;
   }
-  oauthUsedCodes.set(code.jti, code.exp * 1000);
+  oauthState.markCodeUsed(code.jti, code.exp * 1000);
   const now = Math.floor(Date.now() / 1000);
   const access = signOAuthPayload({
     typ: 'oauth_access',
