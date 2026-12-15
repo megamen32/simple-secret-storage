@@ -1,4 +1,8 @@
 """Black-box contract for a bounded, independently approved vault write."""
+import concurrent.futures
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import socket
@@ -8,44 +12,91 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-import concurrent.futures
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CANONICAL = ROOT
+# A pre-fix core source can be named here to reproduce the stranded-write RED.
+CORE_SOURCE = Path(os.environ.get('SSS_READINESS_TEST_CORE', ROOT / 'readiness-core/main.go'))
+PROXY = 'synthetic-proxy-auth-only-0123456789'
 
 
 class CreateOnlyContract(unittest.TestCase):
+    def test_unacknowledged_write_states_never_overwrite_and_stay_receiptable(self):
+        """Every core call is a fresh process, so a residue left by a killed call is all the next call sees."""
+        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as home:
+            root = Path(home); core = root / 'core'; vault = root / 'readiness'
+            subprocess.run(['go', 'build', '-o', str(core), str(CORE_SOURCE)], check=True)
+            receipt_key = b'synthetic-receipt-key-for-test-only-32bytes'
+            (root / 'key').write_bytes(b'k' * 32); (root / 'receipt-key').write_bytes(receipt_key)
+            def invoke(**body):
+                result = subprocess.run([str(core)], input=json.dumps(body), text=True, capture_output=True, check=True,
+                                        env=dict(os.environ, SSS_READINESS_ROOT=home, SSS_READINESS_RECEIPT_KEY_FILE=str(root / 'receipt-key')))
+                return json.loads(result.stdout)
+            for index, residue in enumerate(('unlinked-temporary-write', 'linked-item')):
+                name = f'herder-readiness.residue{index}'; binding = dict(operation_id=f'operation-{index}', grant_id=f'{index + 1:x}' * 32)
+                approval = invoke(action='approve', name=name); self.assertEqual(201, approval['status'])
+                request = dict(action='create', name=name, value=f'value-{index}', token=approval['token'], **binding)
+                if residue == 'linked-item':  # killed after the atomic link, before the reply
+                    self.assertEqual(201, invoke(**request)['status'])
+                (vault / '.pending-orphan').write_bytes(b'temporary write that was never linked')
+                self.assertEqual(409 if residue == 'linked-item' else 401, invoke(**{**request, 'token': '0' * 64})['status'])
+                self.assertEqual(409 if residue == 'linked-item' else 201, invoke(**request)['status'])
+                self.assertEqual(409, invoke(**{**request, 'value': 'replacement'})['status'])
+                payload = f"{binding['operation_id']}|{binding['grant_id']}|{name}|{hashlib.sha256(f'value-{index}'.encode()).hexdigest()}".encode()
+                receipt = invoke(action='receipt', name=name, **binding)
+                self.assertEqual(200, receipt['status'], 'the owner must be able to prove the durable value after any retry')
+                self.assertEqual(payload.hex() + '.' + hmac.new(receipt_key, payload, hashlib.sha256).hexdigest(), receipt['token'])
+
     def test_owner_approved_item_survives_restart_and_is_create_only(self):
         with tempfile.TemporaryDirectory(dir='/tmp/opencode') as home:
             core = str(Path(home) / 'readiness-core')
-            subprocess.run(['go', 'build', '-o', core, str(ROOT/'readiness-core/main.go')], check=True)
+            subprocess.run(['go', 'build', '-o', core, str(CORE_SOURCE)], check=True)
             receipt_key=Path(home)/'receipt-key'; receipt_key.write_bytes(b'synthetic-receipt-key-for-test-only-32bytes')
+            proxy_key=Path(home)/'proxy-key'; proxy_key.write_text(PROXY)
+            secrets=[PROXY, 'synthetic-value']; output=open(Path(home)/'server.log','ab')   # nothing in secrets may reach the captured server output
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
             origin = f'http://127.0.0.1:{port}'
             env = dict(os.environ, HOME=home, SSS_API_KEY='synthetic-vault-admin', SSS_PORT=str(port), SSS_SERVER_URL=origin,
                        SSS_READINESS_NAMESPACE_ENABLED='1', SSS_READINESS_GRANT_OWNER='owner', SSS_READINESS_CORE=core,
-                       SSS_READINESS_RECEIPT_KEY_FILE=str(receipt_key))
+                       SSS_READINESS_RECEIPT_KEY_FILE=str(receipt_key), SSS_READINESS_PROXY_KEY_FILE=str(proxy_key))
             def start():
-                p = subprocess.Popen(['node', str(ROOT/'dist/server.js')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                p = subprocess.Popen(['node', str(ROOT/'dist/server.js')], env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try: urllib.request.urlopen(origin+'/', timeout=1).close(); return p
                     except (OSError, urllib.error.URLError): time.sleep(.05)
                 self.fail('isolated vault did not start')
-            def call(path, body=None, headers=None):
+            def call(path, body=None, headers=None, timeout=3):
                 r=urllib.request.Request(origin+path, data=None if body is None else json.dumps(body).encode(), headers={'Content-Type':'application/json', **(headers or {})}, method='GET' if body is None else 'POST')
                 try:
-                    with urllib.request.urlopen(r,timeout=3) as response: return response.status,response.read()
+                    with urllib.request.urlopen(r,timeout=timeout) as response: return response.status,response.read()
                 except urllib.error.HTTPError as error: return error.code,error.read()
+            def repeated(path, body, headers):
+                """Sends one header more than once, which urllib cannot express."""
+                conn=http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                conn.putrequest('POST', path)
+                for name, value in headers + [('Content-Type','application/json')]: conn.putheader(name, value)
+                conn.endheaders(json.dumps(body).encode())
+                status=conn.getresponse().status; conn.close(); return status
             owner={'x-sss-trusted-proxy':'1','x-gptadmin-user':'owner','Origin':'https://pswd.bezrabotnyi.com','x-forwarded-host':'pswd.bezrabotnyi.com','x-forwarded-proto':'https'}
             legacy={'Authorization':'Bearer synthetic-vault-admin'}
             process=start()
             try:
                 item={'name':'herder-readiness.fixture','value':'synthetic-value','approve':True}
                 approval={'name':item['name'],'approve':True}
+                hop=('x-sss-readiness-proxy-auth', PROXY)
+                self.assertEqual(401,call('/api/readiness-grant/approve',approval,owner)[0], 'forged proxy identity alone must never approve')
+                for headers in (list(owner.items()) + [('x-sss-readiness-proxy-auth', PROXY[:-1] + '8')],                     # wrong key
+                                list(owner.items()) + [hop, hop],                                                     # duplicated, even when valid
+                                list(owner.items()) + [hop, ('Authorization', 'Bearer synthetic-vault-admin')]):     # mixed with a bearer
+                    self.assertEqual(401, repeated('/api/readiness-grant/approve', approval, headers))
+                for forged in ({**owner, hop[0]: PROXY, 'x-gptadmin-user': 'someone-else'}, {**owner, hop[0]: PROXY, 'Origin': 'https://evil.example'}):
+                    self.assertEqual(401, call('/api/readiness-grant/approve', approval, forged)[0])
+                self.assertEqual(401, call('/api/readiness-grant', item, {hop[0]: PROXY})[0], 'the proxy key is never a write capability')
+                owner['x-sss-readiness-proxy-auth']=PROXY
                 status,body=call('/api/readiness-grant/approve',approval,owner)
-                self.assertEqual(201,status); capability=json.loads(body)['token']
+                self.assertEqual(201,status); capability=json.loads(body)['token']; secrets.append(capability)
                 self.assertIn(call('/api/readiness-grant',item,legacy)[0], (401,403))
                 scoped={'Authorization':'Bearer '+capability}
                 self.assertEqual(401,call('/api/readiness-grant',{**item,'name':'herder-readiness.other'},scoped)[0])
@@ -60,9 +111,20 @@ class CreateOnlyContract(unittest.TestCase):
                 self.assertNotIn('synthetic-value',receipt)
                 self.assertEqual(409,call('/api/readiness-grant',{**item,'value':'replacement'},scoped)[0])
                 self.assertEqual(403,call('/api/secrets',{'name':item['name'],'value':'replacement'},legacy)[0])
+                crash={'name':'herder-readiness.crash','value':'crash-value','operation_id':'crash-operation','grant_id':'2'*32}; secrets.append('crash-value')
+                status,body=call('/api/readiness-grant/approve',{'name':crash['name'],'approve':True},owner)
+                self.assertEqual(201,status); crash_auth={'Authorization':'Bearer '+json.loads(body)['token']}; secrets.append(crash_auth['Authorization'][7:])
+                vault=Path(home)/'.sss'; vault_key=(vault/'key').read_bytes(); (vault/'key').unlink(); os.mkfifo(vault/'key')   # the next core call blocks at its vault key read, after the approval was accepted
+                self.assertEqual(503, call('/api/readiness-grant',crash,crash_auth,timeout=20)[0], 'a write killed before its item is linked must not be acknowledged')
+                (vault/'key').unlink(); (vault/'key').write_bytes(vault_key)
+                self.assertFalse((vault/'readiness'/f"{crash['name']}.enc").exists())
+                process.terminate(); process.wait(timeout=5); process=start()
+                self.assertEqual(201, call('/api/readiness-grant',crash,crash_auth)[0], 'the same approved capability completes the interrupted write after restart')
+                self.assertEqual(409, call('/api/readiness-grant',{**crash,'value':'replacement'},crash_auth)[0])
+                self.assertEqual('crash-value', json.loads(call('/api/secrets/herder-readiness.crash/value',headers=legacy)[1])['value'])
                 race_item={'name':'herder-readiness.race','value':'race-original'}
                 status,body=call('/api/readiness-grant/approve',{'name':race_item['name'],'approve':True},owner)
-                self.assertEqual(201,status); race_auth={'Authorization':'Bearer '+json.loads(body)['token']}
+                self.assertEqual(201,status); race_auth={'Authorization':'Bearer '+json.loads(body)['token']}; secrets.append(race_auth['Authorization'][7:])
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     a=pool.submit(call,'/api/readiness-grant',race_item,race_auth)
                     b=pool.submit(call,'/api/secrets',{'name':race_item['name'],'value':'race-overwrite'},legacy)
@@ -92,8 +154,14 @@ class CreateOnlyContract(unittest.TestCase):
                 self.assertEqual(200,call('/api/readiness-grant/revoke-read',{'name':item['name'],'approve':True},owner)[0])
                 status,_=call('/mcp',{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'synthetic','version':'1'}}},scoped_read)
                 self.assertEqual(401,status)
+                env.pop('SSS_READINESS_PROXY_KEY_FILE'); process.terminate(); process.wait(timeout=5); process=start()
+                self.assertEqual(401, call('/api/readiness-grant/approve',{'name':'herder-readiness.keyless','approve':True},owner)[0], 'without a configured proxy key every management route stays closed')
+                self.assertEqual({'mode':'sso','user':'owner'}, json.loads(call('/api/session',headers={'x-sss-trusted-proxy':'1','x-gptadmin-user':'owner'})[1]), 'the ordinary owner session does not depend on the readiness proxy gate')
+                server_log = (Path(home)/'server.log').read_text()
+                self.assertIn('SSS listening', server_log, 'the server output was not captured')
+                for secret in secrets + [read_token, receipt]: self.assertNotIn(secret, server_log, 'a credential reached the server output')
             finally:
-                process.terminate(); process.wait(timeout=5)
+                process.terminate(); process.wait(timeout=5); output.close()
 
     def test_existing_reserved_name_disables_capability_without_displacement(self):
         with tempfile.TemporaryDirectory(dir='/tmp/opencode') as home:
@@ -148,45 +216,13 @@ class CreateOnlyContract(unittest.TestCase):
             finally:
                 process.terminate(); process.wait(timeout=5)
 
-    def test_owner_create_only_does_not_overwrite_existing_value(self):
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as home:
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-            origin = f'http://127.0.0.1:{port}'
-            env = dict(os.environ, HOME=home, SSS_API_KEY='synthetic-vault-admin',
-                       SSS_PORT=str(port), SSS_SERVER_URL=origin,
-                       SSS_READINESS_GRANT_OWNER='owner')
-            process = subprocess.Popen(['node', str(CANONICAL / 'dist/server.js')], env=env,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                for _ in range(100):
-                    try:
-                        urllib.request.urlopen(origin + '/', timeout=1).close(); break
-                    except (OSError, urllib.error.URLError): time.sleep(.05)
-                def call(path, body, headers):
-                    request = urllib.request.Request(origin + path, data=json.dumps(body).encode(),
-                                                     headers={'Content-Type':'application/json', **headers}, method='POST')
-                    try:
-                        response = urllib.request.urlopen(request, timeout=3); status = response.status; response.close(); return status
-                    except urllib.error.HTTPError as error: return error.code
-                legacy = {'Authorization':'Bearer synthetic-vault-admin'}
-                self.assertEqual(200, call('/api/secrets', {'name':'synthetic-readiness-grant', 'value':'original'}, legacy))
-                owner = {'x-sss-trusted-proxy':'1', 'x-gptadmin-user':'owner', 'Origin':'https://pswd.bezrabotnyi.com',
-                         'x-forwarded-host':'pswd.bezrabotnyi.com', 'x-forwarded-proto':'https'}
-                self.assertEqual(409, call('/api/readiness-grant', {'name':'synthetic-readiness-grant', 'value':'replacement', 'approve':True}, owner))
-                req = urllib.request.Request(origin+'/api/secrets/synthetic-readiness-grant/value', headers=legacy)
-                with urllib.request.urlopen(req, timeout=3) as response:
-                    self.assertEqual('original', json.load(response)['value'])
-            finally:
-                process.terminate(); process.wait(timeout=5)
-
     def test_unknown_create_only_capability_denied(self):
         with tempfile.TemporaryDirectory(dir='/tmp/opencode') as home:
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
             origin = f'http://127.0.0.1:{port}'
             env = dict(os.environ, HOME=home, SSS_API_KEY='synthetic-vault-admin',
-                       SSS_PORT=str(port), SSS_SERVER_URL=origin)
+                       SSS_PORT=str(port), SSS_SERVER_URL=origin, SSS_READINESS_NAMESPACE_ENABLED='1')
             process = subprocess.Popen(['node', str(CANONICAL / 'dist/server.js')], env=env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:

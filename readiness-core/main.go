@@ -194,18 +194,8 @@ func create(root string, r request) (int, string, error) {
 	if r.Action == "verify-read" {
 		return 200, "", nil
 	}
-	if err = os.Rename(approval, approval+".used"); err != nil {
-		return 0, "", err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return 0, "", err
-	}
-	err = d.Sync()
-	d.Close()
-	if err != nil {
-		return 0, "", err
-	}
+	// The approval is consumed by the item itself: the link below is create-only, so a call
+	// killed before it leaves an approval the same capability may retry, never an overwrite.
 	key, err := os.ReadFile(filepath.Join(root, "key"))
 	if err != nil {
 		return 0, "", err
@@ -247,7 +237,7 @@ func create(root string, r request) (int, string, error) {
 	} else if err != nil {
 		return 0, "", err
 	}
-	d, err = os.Open(dir)
+	d, err := os.Open(dir)
 	if err != nil {
 		return 0, "", err
 	}

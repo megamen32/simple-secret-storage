@@ -4,6 +4,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { Storage, SecretMeta } from './storage.js';
 import {
   ensureDirs,
@@ -120,6 +121,14 @@ function isSameSsoOrigin(req: Request): boolean {
   } catch {
     return false;
   }
+}
+function readinessTrustedProxy(req: Request): boolean {
+  try {
+    const values = req.rawHeaders.filter((_, i) => i % 2 === 0).filter(h => h.toLowerCase() === 'x-sss-readiness-proxy-auth');
+    const expected = readFileSync(process.env.SSS_READINESS_PROXY_KEY_FILE || '', 'utf8').trim();
+    const actual = req.get('x-sss-readiness-proxy-auth') || '';
+    return values.length === 1 && expected.length >= 32 && actual.length === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+  } catch { return false; }
 }
 
 type OAuthCodePayload = {
@@ -621,7 +630,7 @@ app.get('/api/secrets', auth, (_req: Request, res: Response) => {
 });
 app.post('/api/readiness-grant/register-recipient', (req: Request, res: Response) => {
   if (!storage.readinessNamespaceAvailable()) { res.status(503).json({error:'unavailable'}); return; }
-  if (!process.env.SSS_READINESS_GRANT_OWNER || ssoIdentity(req) !== process.env.SSS_READINESS_GRANT_OWNER || !isSameSsoOrigin(req) || req.headers.authorization) { res.status(401).json({error:'unauthorized'}); return; }
+  if (!process.env.SSS_READINESS_GRANT_OWNER || !readinessTrustedProxy(req) || ssoIdentity(req) !== process.env.SSS_READINESS_GRANT_OWNER || !isSameSsoOrigin(req) || req.headers.authorization) { res.status(401).json({error:'unauthorized'}); return; }
   if (req.body?.approve !== true || typeof req.body?.name !== 'string' || !storage.getSecret(req.body.name) || typeof req.body?.public_key !== 'string') { res.status(400).json({error:'invalid request'}); return; }
   try { storage.registerAgent('herder-readiness', req.body.public_key, 'approved readiness recipient'); res.set('Cache-Control','no-store').json({ok:true}); }
   catch { res.status(409).json({error:'recipient conflict'}); }
@@ -631,7 +640,7 @@ app.post(['/api/readiness-grant/approve', '/api/readiness-grant/approve-read', '
   const management = _req.path !== '/api/readiness-grant';
   const action = management ? _req.path.split('/').pop()! : 'create';
   const owner = process.env.SSS_READINESS_GRANT_OWNER || '';
-  if (management && (!owner || ssoIdentity(_req) !== owner || !isSameSsoOrigin(_req) || _req.headers.authorization)) { res.status(401).json({error:'unauthorized'}); return; }
+  if (management && (!owner || !readinessTrustedProxy(_req) || ssoIdentity(_req) !== owner || !isSameSsoOrigin(_req) || _req.headers.authorization)) { res.status(401).json({error:'unauthorized'}); return; }
   const headers = _req.rawHeaders.filter((_,i) => i%2===0).filter(h => h.toLowerCase() === 'authorization');
   if (!management && (headers.length !== 1 || _req.headers.cookie || !/^Bearer [0-9a-f]{64}$/.test(_req.headers.authorization || ''))) { res.status(401).json({error:'unauthorized'}); return; }
   if (typeof _req.body?.name !== 'string' || (management ? _req.body?.approve !== true : typeof _req.body?.value !== 'string')) { res.status(400).json({error:'invalid request'}); return; }
