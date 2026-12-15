@@ -3,10 +3,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { Storage, SecretMeta } from './storage.js';
 import {
   ensureDirs,
   BLOBS_DIR,
+  SSS_DIR,
   TRUSTED_PROXY_HEADER,
   TRUSTED_PROXY_VALUE,
   SSO_USER_HEADER,
@@ -571,7 +573,22 @@ app.post('/oauth/token', (req: Request, res: Response) => {
 });
 
 app.all('/mcp', async (req: any, res: any, next: NextFunction) => {
-  if (!oauthBearer(req)) {
+  const narrow = /^Bearer (herder-readiness\.[a-z0-9][a-z0-9._-]{0,63}):([0-9a-f]{64})$/.exec(req.headers.authorization || '');
+  if (narrow) {
+    if (!storage.readinessNamespaceAvailable() || req.headers.cookie || req.rawHeaders.filter((_: string,i: number) => i%2===0).filter((h: string) => h.toLowerCase()==='authorization').length !== 1) { res.status(401).end(); return; }
+    const body = req.body, method = body?.method, name = body?.params?.name, args = body?.params?.arguments;
+    const allowed = method === 'initialize' || method === 'notifications/initialized' ||
+      (method === 'tools/call' && ((name === 'get_secret' && args?.name === narrow[1] && args?.agent_id === 'herder-readiness') ||
+       (name === 'register_agent' && args?.agent_id === 'herder-readiness' &&
+        typeof args?.public_key === 'string' && storage.getAgent('herder-readiness')?.publicKey === args.public_key)));
+    if (!allowed) { res.status(403).end(); return; }
+    const result = spawnSync(process.env.SSS_READINESS_CORE || '/app/readiness-core', [], {
+      input:JSON.stringify({action:'verify-read',name:narrow[1],token:narrow[2],value:''}), encoding:'utf8', timeout:5000,
+      env:{SSS_READINESS_ROOT:SSS_DIR()}, maxBuffer:4096,
+    });
+    try { if (result.status !== 0 || JSON.parse(result.stdout).status !== 200) { res.status(401).end(); return; } }
+    catch { res.status(503).end(); return; }
+  } else if (!oauthBearer(req)) {
     res.set('WWW-Authenticate', 'Bearer resource_metadata="' + OAUTH_ISSUER + '/.well-known/oauth-protected-resource"');
     res.status(401).json({ error: 'unauthorized' });
     return;
@@ -602,6 +619,34 @@ app.get('/api/session', auth, (req: Request, res: Response) => {
 app.get('/api/secrets', auth, (_req: Request, res: Response) => {
   res.json({ secrets: storage.listSecrets() });
 });
+app.post('/api/readiness-grant/register-recipient', (req: Request, res: Response) => {
+  if (!storage.readinessNamespaceAvailable()) { res.status(503).json({error:'unavailable'}); return; }
+  if (!process.env.SSS_READINESS_GRANT_OWNER || ssoIdentity(req) !== process.env.SSS_READINESS_GRANT_OWNER || !isSameSsoOrigin(req) || req.headers.authorization) { res.status(401).json({error:'unauthorized'}); return; }
+  if (req.body?.approve !== true || typeof req.body?.name !== 'string' || !storage.getSecret(req.body.name) || typeof req.body?.public_key !== 'string') { res.status(400).json({error:'invalid request'}); return; }
+  try { storage.registerAgent('herder-readiness', req.body.public_key, 'approved readiness recipient'); res.set('Cache-Control','no-store').json({ok:true}); }
+  catch { res.status(409).json({error:'recipient conflict'}); }
+});
+app.post(['/api/readiness-grant/approve', '/api/readiness-grant/approve-read', '/api/readiness-grant/revoke-read', '/api/readiness-grant/receipt', '/api/readiness-grant'], (_req: Request, res: Response) => {
+  if (!storage.readinessNamespaceAvailable()) { res.status(503).json({ error: 'unavailable' }); return; }
+  const management = _req.path !== '/api/readiness-grant';
+  const action = management ? _req.path.split('/').pop()! : 'create';
+  const owner = process.env.SSS_READINESS_GRANT_OWNER || '';
+  if (management && (!owner || ssoIdentity(_req) !== owner || !isSameSsoOrigin(_req) || _req.headers.authorization)) { res.status(401).json({error:'unauthorized'}); return; }
+  const headers = _req.rawHeaders.filter((_,i) => i%2===0).filter(h => h.toLowerCase() === 'authorization');
+  if (!management && (headers.length !== 1 || _req.headers.cookie || !/^Bearer [0-9a-f]{64}$/.test(_req.headers.authorization || ''))) { res.status(401).json({error:'unauthorized'}); return; }
+  if (typeof _req.body?.name !== 'string' || (management ? _req.body?.approve !== true : typeof _req.body?.value !== 'string')) { res.status(400).json({error:'invalid request'}); return; }
+  const result = spawnSync(process.env.SSS_READINESS_CORE || '/app/readiness-core', [], {
+    input: JSON.stringify({action, name:_req.body.name, value:management?'':_req.body.value, token:management?'':_req.headers.authorization!.slice(7), operation_id:_req.body.operation_id || '', grant_id:_req.body.grant_id || ''}), encoding:'utf8', timeout:5000,
+    env:{ SSS_READINESS_ROOT: SSS_DIR(), SSS_READINESS_RECEIPT_KEY_FILE:process.env.SSS_READINESS_RECEIPT_KEY_FILE || '' }, maxBuffer:4096,
+  });
+  try {
+    const status = JSON.parse(result.stdout).status;
+    if (![200, 201, 400, 401, 403, 404, 409, 503].includes(status) || result.status !== 0) throw new Error('invalid core response');
+    const reply = JSON.parse(result.stdout);
+    if (action === 'revoke-read' && status === 200) revokeDecryptTokens(_req.body.name);
+    res.set('Cache-Control', 'no-store').status(status).json(management && status===201 ? { token: action==='approve-read' ? `${_req.body.name}:${reply.token}` : reply.token } : action==='receipt' && status===200 ? {receipt:reply.token} : { ok:status===201 || status===200 });
+  } catch { res.status(503).json({ error:'unavailable' }); }
+});
 
 /* Reveal one value only on explicit request. This is deliberately separate
    from the metadata list and is never cacheable by a browser or proxy. */
@@ -615,6 +660,7 @@ app.get('/api/secrets/:name/value', auth, (req: Request, res: Response) => {
 app.post('/api/secrets', auth, (req: Request, res: Response) => {
   const { name, value, description, url, account } = req.body;
   if (!name || typeof name !== 'string') { res.status(400).json({ error: 'name required' }); return; }
+  if (storage.readinessNamespaceAvailable() && sanitizeName(name).toLowerCase().startsWith('herder-readiness.')) { res.status(403).json({ error: 'reserved namespace' }); return; }
   if (!value || typeof value !== 'string') { res.status(400).json({ error: 'value required' }); return; }
   try {
     storage.saveSecret(name, value, { description, url, account });
