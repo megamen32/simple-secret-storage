@@ -1,6 +1,6 @@
 import {
   readFileSync, writeFileSync, unlinkSync, existsSync, copyFileSync,
-  openSync, closeSync, fsyncSync, renameSync,
+  openSync, closeSync, fsyncSync, renameSync, readdirSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -17,6 +17,12 @@ export interface AgentKey {
 
 const AGENTS_FILE = () => join(SSS_DIR(), 'agents.json');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+let readinessNamespaceActive = false;
+const readinessPrefix = (name: string): boolean => sanitizeName(name).toLowerCase().startsWith('herder-readiness.');
+const reservedReadiness = (name: string): boolean => readinessNamespaceActive && readinessPrefix(name);
+function rejectReserved(name: string): void {
+  if (reservedReadiness(name)) throw new Error('reserved readiness namespace');
+}
 
 export interface SecretMeta {
   description?: string;
@@ -114,10 +120,16 @@ function writeJson(path: string, data: Record<string, any>): void {
 export class Storage {
   constructor() {
     ensureDirs();
+    if (process.env.SSS_READINESS_NAMESPACE_ENABLED === '1') {
+      const entries = readJson<Record<string, SecretMeta>>(SECRETS_FILE());
+      readinessNamespaceActive = !Object.keys(entries).some(readinessPrefix) &&
+        !readdirSync(BLOBS_DIR()).some(readinessPrefix);
+    }
     if (!existsSync(KEY_FILE())) {
       writeFileSync(KEY_FILE(), generateKey(), { mode: 0o600 });
     }
   }
+  readinessNamespaceAvailable(): boolean { return readinessNamespaceActive; }
 
   getKey(): Buffer {
     const k = readFileSync(KEY_FILE());
@@ -129,6 +141,17 @@ export class Storage {
 
   getSecret(name: string): { blob: Buffer; meta: SecretMeta } | null {
     const clean = sanitizeName(name);
+    if (reservedReadiness(clean)) {
+      const blob = join(SSS_DIR(), 'readiness', `${clean}.enc`);
+      if (!existsSync(blob)) return null;
+      let data = readFileSync(blob);
+      if (data.subarray(0, 16).toString() === 'SSS-READINESS-1\n') {
+        let end = 16;
+        for (let i = 0; i < 2; i++) { end = data.indexOf(10, end) + 1; if (!end) throw new Error('invalid readiness envelope'); }
+        data = data.subarray(end);
+      }
+      return { blob:data, meta:{ sha256:'', created:'' } };
+    }
     const secrets = readJson<Record<string, SecretMeta>>(SECRETS_FILE());
     const meta = secrets[clean];
     if (!meta) return null;
@@ -139,6 +162,7 @@ export class Storage {
 
   getSecretMeta(name: string): SecretMeta | null {
     const clean = sanitizeName(name);
+    if (reservedReadiness(clean)) return this.getSecret(clean)?.meta ?? null;
     return readJson<Record<string, SecretMeta>>(SECRETS_FILE())[clean] ?? null;
   }
 
@@ -153,6 +177,7 @@ export class Storage {
     plaintext: string,
     extra?: { description?: string; url?: string; account?: string },
   ): void {
+    rejectReserved(name);
     const clean = sanitizeName(name);
     const key = this.getKey();
     writeFileSync(join(BLOBS_DIR(), `${clean}.enc`), encrypt(plaintext, key), { mode: 0o600 });
@@ -173,6 +198,7 @@ export class Storage {
     name: string,
     patch: { description?: string; url?: string; account?: string },
   ): boolean {
+    rejectReserved(name);
     const clean = sanitizeName(name);
     const secrets = readJson<Record<string, SecretMeta>>(SECRETS_FILE());
     if (!(clean in secrets)) return false;
@@ -182,6 +208,7 @@ export class Storage {
   }
 
   deleteSecret(name: string): boolean {
+    rejectReserved(name);
     const clean = sanitizeName(name);
     const secrets = readJson<Record<string, SecretMeta>>(SECRETS_FILE());
     if (!(clean in secrets)) return false;
@@ -205,6 +232,7 @@ export class Storage {
    *  is switched and the old blob is removed afterwards, so an
    *  interrupted rename never loses the stored value. */
   renameSecret(from: string, to: string): RenameSecretResult {
+    if (reservedReadiness(from) || reservedReadiness(to)) return { status: 'conflict' };
     let source: string;
     let target: string;
     try {
@@ -274,6 +302,7 @@ export class Storage {
   fillPending(token: string, plaintext: string): PendingFillResult | null {
     const entry = this.resolveInputToken(token);
     if (!entry) return null;
+    rejectReserved(entry.name);
     const clean = entry.name;
     const requestId = entry.meta.requestId;
     const key = this.getKey();
@@ -296,6 +325,7 @@ export class Storage {
    *  or not), returns its existing inputToken so a second agent call
    *  yields the same URL instead of leaking that the secret exists. */
   requestPending(name: string, requestId?: string): { token: string; fresh: boolean; requestId?: string } {
+    rejectReserved(name);
     if (requestId !== undefined && !UUID.test(requestId)) {
       throw new Error('requestId must be an opaque UUID');
     }
