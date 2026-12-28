@@ -1,5 +1,7 @@
 # SSS — Simple Secret Storage (MCP)
 
+[Русский](README.ru.md) · [简体中文](README.zh.md)
+
 End-to-end encrypted secret delivery for LLM agents.
 
 The agent asks for a secret **by name**. The server returns a one-time URL
